@@ -71,6 +71,7 @@ git clone https://github.com/240xu/dsh-session-lazy-view && cp -r dsh-session-la
 |---|---|
 | `GET /lazyview` | HTML 面板：按项目分组列出会话，>10MB 标红，每行 tail 按钮展开最近 2 帧，支持“上一页” |
 | `GET /lazyview/api/list` | JSON：`{root, projects:[{project, sessions:[{sessionId, path, artifact, format, bytes, mtime, big}]}]}`，纯 stat |
+| `GET /lazyview/api/guard` | JSON：宿主 `old_space`/cgroup `anon`/PSI/RSS + live/cold 会话的事件数、日志字节、agent 状态、阈值级别；纯只读，不打开 cold 日志 |
 | `GET /lazyview/api/tail?path=<相对路径>&frames=2&skip=0` | JSON：从尾部解压 `frames` 帧；`skip` 为翻页偏移（跳过最新 skip 帧后再取 frames 帧）。帧内事件已文本化（role + 截断到 2000 字符的 text / tool-call / tool-result） |
 
 `path` 必须是 `/api/list` 返回的 `path`（相对 sessions 根，且必须以
@@ -190,3 +191,49 @@ git clone https://github.com/240xu/dsh-session-lazy-view && cp -r dsh-session-la
 - **countFrames carry 丢字节**：每轮全零新缓冲从未拷入上轮 3 字节 carry → 跨 1MB
   边界 zstd magic 全漏计（实测 magic@边界 count=0 应 1）→ `?fast=1` 对 >1MB 文件
   系统性偏低。回归测试在原代码上实证红（15/1 → 16/16）。
+
+## 0.4.0 · 内存守卫（只读）
+
+`/lazyview` 顶部新增 Memory guard 区块，并开放 `GET /lazyview/api/guard`。它从 dsh 服务读取 live 会话的 `seq`、agent 状态和 `sessionPersistence` 的 `sizeBytes`；cold 会话只显示文件大小，不打开日志。宿主卡片显示 V8 `old_space`、cgroup `memory.stat` 的 `anon`、PSI 和 RSS。
+
+默认阈值（可在 profile patch 的 `guard` 下覆盖）：
+
+```yaml
+- id: dsh-session-lazy-view
+  config:
+    guard:
+      warnAtEvents: 40000
+      compactAtEvents: 50000
+      compactHeapCeilingBytes: 2147483648
+      rolloverAtEvents: 60000
+      rolloverAtTurns: 250
+      emergency:
+        enabled: false
+        oldSpaceBytes: 2415919104
+        cgroupBytes: 3006477107
+```
+
+这一版仍然只读：不压缩、不滚动、不归档、不重启。`/lazyview/api/guard` 的 `available:false` 表示当前宿主没有挂载 dsh session services，只显示宿主机指标。lazy-view 不累计 `turn/start`，因此阈值按事件数评估；`rolloverAtTurns` 仅作为兼容字段保留。
+
+### 实测数据（2026-12-13，wuming，Node 24）
+
+`readTailFrames()` 读最后 2 帧（默认 1MB 尾部窗口，只解压候选帧），实测：
+
+| 会话文件 | 大小 | 读最后 2 帧 |
+|---|---:|---:|
+| `0b94385a…` | 44.0 MB | 159 ms |
+| `d023a82d…` | 20.9 MB | 77 ms |
+| `7d672c1c…` | 17.3 MB | 58 ms |
+| `be96be81…`（最大老会话） | 131 MB | 53 ms |
+
+耗时随磁盘缓存和机器负载波动；关键是**不随文件总大小线性增长**。
+
+`/lazyview/api/guard` 的 smoke（fake session services + 真实宿主统计，200 OK）：
+
+```json
+{"available":true,"host":{"oldSpaceBytes":3220192,"cgroupAnonBytes":200941568,"psiSomeAvg10":0,"rssBytes":52789248,"errors":[]},"sessions":[{"id":"live","events":40000,"agentStatus":"idle","live":true,"level":"warn","reason":"events 40000 >= warnAtEvents 40000"},{"id":"cold","events":null,"sizeBytes":137400976,"agentStatus":"unknown","live":false,"level":"ok"}]}
+```
+
+直接背景：2026-12-12 的 dsh-web 故障会话有 63,240 个事件、45.1MB zstd、约 0.13GB 解压文本，主 isolate 达到 `heapUsed 2.85GB`、`old_space 2.73GB`、RSS 2.62GB、swap 1.07GB；重启才能清零。guard 不解压整份文件，只显示风险；它不修复核心的全量恢复问题。
+
+测试：23/23 通过（含真实 heap-space 字段名回归测试）。
