@@ -71,6 +71,7 @@ git clone https://github.com/240xu/dsh-session-lazy-view && cp -r dsh-session-la
 |---|---|
 | `GET /lazyview` | HTML 面板：按项目分组列出会话，>10MB 标红，每行 tail 按钮展开最近 2 帧，支持“上一页” |
 | `GET /lazyview/api/list` | JSON：`{root, projects:[{project, sessions:[{sessionId, path, artifact, format, bytes, mtime, big}]}]}`，纯 stat |
+| `GET /lazyview/api/guard` | JSON：宿主 `old_space`/cgroup `anon`/PSI/RSS + live/cold 会话的事件数、日志字节、agent 状态、阈值级别；纯只读，不打开 cold 日志 |
 | `GET /lazyview/api/tail?path=<相对路径>&frames=2&skip=0` | JSON：从尾部解压 `frames` 帧；`skip` 为翻页偏移（跳过最新 skip 帧后再取 frames 帧）。帧内事件已文本化（role + 截断到 2000 字符的 text / tool-call / tool-result） |
 
 `path` 必须是 `/api/list` 返回的 `path`（相对 sessions 根，且必须以
@@ -190,3 +191,26 @@ git clone https://github.com/240xu/dsh-session-lazy-view && cp -r dsh-session-la
 - **countFrames carry 丢字节**：每轮全零新缓冲从未拷入上轮 3 字节 carry → 跨 1MB
   边界 zstd magic 全漏计（实测 magic@边界 count=0 应 1）→ `?fast=1` 对 >1MB 文件
   系统性偏低。回归测试在原代码上实证红（15/1 → 16/16）。
+
+## 0.4.0 · 内存守卫（只读）
+
+`/lazyview` 顶部新增 Memory guard 区块，并开放 `GET /lazyview/api/guard`。它从 dsh 服务读取 live 会话的 `seq`、agent 状态和 `sessionPersistence` 的 `sizeBytes`；cold 会话只显示文件大小，不打开日志。宿主卡片显示 V8 `old_space`、cgroup `memory.stat` 的 `anon`、PSI 和 RSS。
+
+默认阈值（可在 profile patch 的 `guard` 下覆盖）：
+
+```yaml
+- id: dsh-session-lazy-view
+  config:
+    guard:
+      warnAtEvents: 40000
+      compactAtEvents: 50000
+      compactHeapCeilingBytes: 2147483648
+      rolloverAtEvents: 60000
+      rolloverAtTurns: 250
+      emergency:
+        enabled: false
+        oldSpaceBytes: 2415919104
+        cgroupBytes: 3006477107
+```
+
+这一版仍然只读：不压缩、不滚动、不归档、不重启。`/lazyview/api/guard` 的 `available:false` 表示当前宿主没有挂载 dsh session services，只显示宿主机指标。lazy-view 不累计 `turn/start`，因此阈值按事件数评估；`rolloverAtTurns` 仅作为兼容字段保留。

@@ -54,6 +54,19 @@
 	.ev.masked .badge { color: #9aa0a6; font-style: italic; }
 	.ev.target { outline: 1px solid #fdd663; border-radius: 4px; }
 	.topbar button.active { background: #37435a; border-color: #8ab4f8; }
+	/* 只读内存守卫：宿主卡片 + 会话阈值表 */
+	.guard { margin: 12px 0 18px; }
+	.gcards { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+	.gcard { background: #161b24; border: 1px solid #232a35; border-radius: 6px; padding: 6px 10px; min-width: 120px; }
+	.gcard span { color: #9aa0a6; font-size: 11px; }
+	.gcard b { display: block; color: #d7dde6; }
+	.guard table { font-size: 12px; }
+	.lvl-ok { color: #81c995; }
+	.lvl-warn { color: #fdd663; }
+	.lvl-compact { color: #f28b82; }
+	.lvl-rollover, .lvl-emergency, .lvl-high { color: #f28b82; font-weight: 700; }
+	.guard .gtitle { color: #8ab4f8; font-size: 13px; margin: 0; }
+	.guard .gmeta { color: #9aa0a6; font-size: 11px; }
 </style>
 </head>
 <body>
@@ -61,6 +74,7 @@
 <!-- P0 可发现性：本页即面板（/lazyview 独立页）；宿主无入口是有意设计（纯只读工具），devkit 装了可用 Ctrl+K 打开 -->
 <div class="discover">这是 <b>/lazyview</b> 独立面板页（纯只读查看器）。宿主侧边栏没有入口是有意设计；装了 dsh-devkit 的话可用 <b>Ctrl+K</b> 打开。 <button data-copy-link>复制面板链接</button></div>
 <div id="status" role="status" aria-live="polite">loading…</div>
+<div id="guard" class="guard"></div>
 <!--TIMELINE_LIB-->
 <div id="root"></div>
 <script>
@@ -88,6 +102,91 @@ async function api(path, signal) {
 	if (!body.ok) throw new Error(body.error?.code + ": " + body.error?.message);
 	return body.value;
 }
+
+/* 只读内存守卫：宿主内存卡片 + 会话阈值表；不写入任何会话，不执行动作 */
+function gcell(text, cls) {
+	const td = document.createElement("td");
+	if (cls) td.className = cls;
+	td.textContent = text === null || text === undefined || text === "" ? "—" : String(text);
+	return td;
+}
+function gcard(label, value) {
+	const card = document.createElement("div");
+	card.className = "gcard";
+	const name = document.createElement("span");
+	name.textContent = label;
+	const val = document.createElement("b");
+	val.textContent = value;
+	card.append(name, val);
+	return card;
+}
+function renderGuard(box, state) {
+	box.replaceChildren();
+	const title = document.createElement("h2");
+	title.className = "gtitle";
+	title.textContent = "Memory guard（只读）";
+	box.append(title);
+	const host = state.host ?? {};
+	const cards = document.createElement("div");
+	cards.className = "gcards";
+	cards.append(
+		gcard("old_space", fmtBytes(host.oldSpaceBytes ?? 0)),
+		gcard("cgroup anon", fmtBytes(host.cgroupAnonBytes ?? 0)),
+		gcard("PSI some avg10", String(host.psiSomeAvg10 ?? "—")),
+		gcard("RSS", fmtBytes(host.rssBytes ?? 0))
+	);
+	box.append(cards);
+	const meta = document.createElement("div");
+	meta.className = "gmeta";
+	meta.textContent = `host ${state.hostLevel?.level ?? "?"} · sampled ${state.sampledAt ? new Date(state.sampledAt).toLocaleTimeString() : "—"}` +
+		(host.errors?.length ? ` · host errors: ${host.errors.length}` : "");
+	box.append(meta);
+	if (!state.available) {
+		const note = document.createElement("div");
+		note.className = "gmeta";
+		note.textContent = "dsh session services unavailable — host counters only";
+		box.append(note);
+		return;
+	}
+	const table = document.createElement("table");
+	const head = document.createElement("tr");
+	for (const label of ["session", "cwd", "events", "size", "agent", "live", "level", "reason"]) {
+		const th = document.createElement("th");
+		th.textContent = label;
+		head.append(th);
+	}
+	table.append(head);
+	for (const row of state.sessions ?? []) {
+		const tr = document.createElement("tr");
+		tr.append(
+			gcell(row.id),
+			gcell(row.cwd),
+			gcell(row.events === null ? "unknown" : row.events),
+			gcell(fmtBytes(row.sizeBytes ?? 0)),
+			gcell(row.agentStatus),
+			gcell(row.live ? "yes" : "cold"),
+			gcell(row.level, `lvl-${row.level}`),
+			gcell(row.reason)
+		);
+		table.append(tr);
+	}
+	box.append(table);
+}
+async function loadGuard() {
+	const box = document.getElementById("guard");
+	if (!box) return;
+	try {
+		renderGuard(box, await api("/lazyview/api/guard"));
+	} catch (error) {
+		box.replaceChildren();
+		const note = document.createElement("div");
+		note.className = "gmeta err";
+		note.textContent = "guard: " + error.message;
+		box.append(note);
+	}
+}
+loadGuard();
+setInterval(loadGuard, 30000);
 
 /* 会话内搜索：输入 + 结果列表；新搜索会 abort 上一次（AbortSignal 透传到服务端逐帧扫描） */
 function buildSearch(path) {
