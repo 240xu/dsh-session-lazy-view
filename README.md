@@ -9,6 +9,8 @@ DSH web 插件：**会话惰性查看器**（纯只读）。列出 `~/.dsh/sessi
 
 不做删除、不做归档、不是 Trajectory 替代品；对 `~/.dsh/sessions` 零写入。
 
+> **研究仓库**：本仓库同时是「长会话冷开 / 懒加载」方向的研究档案，包含冷开设计、实测数据、正确性验证、限制与插件化分析，见 [`research/`](research/README.md)。
+
 
 ## 10 秒速查
 
@@ -28,6 +30,16 @@ dsh plugin --profile web add @240xu/dsh-session-lazy-view
 最后一帧结束于 EOF。因此从文件尾部读一个窗口、扫帧魔数、只解压候选帧，
 即可拿到最近事件，成本与文件总大小无关（旧格式 `session.jsonl.zstd`
 为单帧，等效于解压整份，但同样走这条路径）。
+
+## 研究：长会话冷开与懒加载
+
+本仓库也是该方向的研究归档点。核心结论（详见 [research/README.md](research/README.md)，实测数据见 [research/02-measurements.md](research/02-measurements.md)）：
+
+- **只打开会话**（不构建消息）：冷开首开 RSS 217 → 113 MB（−48%），heap 108 → 30 MB（−73%）；真实实例峰值 789 → 408 MB、打开快 3.5×。
+- **请求态不能省**：13,314 条消息 / 43.8M 字符（≈11M tokens）必须全量构建；`deriveMessages` 本身只 +0.3 MB heap。
+- **单帧 zstd 不可懒解压**：14.2 MB 的 2 帧导入日志每次仍需解压 58.8 MB 明文；能省的是 JSON 解析与对象保留（帧内行偏移索引，前缀按需解析）。多帧日志可帧级懒读。
+- **请求序列化峰值可减**：流式 JSON body（chunked）使峰值 RSS −152 MB（中位），耗时 +44 ms；`DSH_STREAM_PAYLOAD=0` 可关。
+- **插件化**尚未原型验证；`SurfaceManager` 私有是主要耦合点。
 
 ## 安装
 
@@ -237,3 +249,7 @@ git clone https://github.com/240xu/dsh-session-lazy-view && cp -r dsh-session-la
 直接背景：2026-12-12 的 dsh-web 故障会话有 63,240 个事件、45.1MB zstd、约 0.13GB 解压文本，主 isolate 达到 `heapUsed 2.85GB`、`old_space 2.73GB`、RSS 2.62GB、swap 1.07GB；重启才能清零。guard 不解压整份文件，只显示风险；它不修复核心的全量恢复问题。
 
 测试：23/23 通过（含真实 heap-space 字段名回归测试）。
+
+## 0.4.1 · 研究档案
+
+本仓库新增 [`research/`](research/README.md)：长会话冷开 / 懒加载方向的设计、实测数据、正确性验证、限制、流式请求体、插件化分析、社区对比与复现指南。插件功能无变化；README 增加研究结论摘要与入口。
